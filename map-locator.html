@@ -47,7 +47,7 @@
 <div id="toast"></div>
 
 <div id="calibBar" class="panel">
-  <div><strong>Calibrate</strong> <span class="t">Zoom in, tap a grid-line crossing, then enter its reference. Spread points across the photo: at least 4, ideally 9 or more.</span></div>
+  <div><strong>Calibrate</strong> <span class="t">Check the red crosses sit on grid crossings. Tap a wrong one to remove it; tap a missed crossing to add it with its reference. At least 4 points, spread out.</span></div>
   <div id="calibStats"></div>
   <div class="row"><button id="calibUndo">Undo last</button><button id="calibCancel">Cancel</button><button id="calibSave" class="primary">Save</button></div>
 </div>
@@ -56,13 +56,14 @@
   <h3 id="sheetTitle"></h3>
   <p id="sheetText"></p>
   <input id="sheetInput" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false">
-  <div class="row"><button id="sheetCancel">Cancel</button><button id="sheetOk" class="primary">OK</button></div>
+  <div class="row"><button id="sheetCancel">Cancel</button><button id="sheetExtra" style="display:none"></button><button id="sheetOk" class="primary">OK</button></div>
 </div>
 
 <div id="menu" class="panel">
   <button id="mTest">Set a test position…</button>
   <button id="mLoad">Load another map photo…</button>
-  <button id="mCalib">Calibrate this photo…</button>
+  <button id="mAuto">Find the grid automatically</button>
+  <button id="mCalib">Calibrate this photo by hand…</button>
   <button id="mReset">Back to the built-in test photo</button>
   <button id="mHelp">How this works</button>
 </div>
@@ -72,7 +73,8 @@
   <p><b>GPS to grid.</b> The phone's GPS position (WGS84) is converted to the Irish Grid with the standard seven-parameter datum shift and the Irish Grid Transverse Mercator projection. That step adds roughly a metre of error, far less than the phone's own.</p>
   <p><b>Grid to photo.</b> The photo is calibrated from grid-line crossings with known references. A perspective fit is corrected locally so it passes exactly through every crossing, which absorbs folds and curl in the paper. The built-in test photo uses 130 crossings found automatically.</p>
   <p><b>Reading the screen.</b> The blue dot is your position; the shaded shape is the phone's reported accuracy. Press and hold anywhere on the map to read off that point's grid reference.</p>
-  <p><b>Your own photos.</b> Load a photo, then calibrate it by tapping crossings and typing references like <i>W 66 74</i>. Photos and calibrations stay on this phone. A handheld photo of a folded map is not flat, so use many points: with only four, errors at the edges can reach 100 m.</p>
+  <p><b>Your own photos.</b> Load a photo and the app looks for the blue grid lines itself. Give it the reference of the one circled crossing (for example <i>W 66 74</i>), or, if you are standing on that map with GPS on, tap where you are. Every other crossing is then numbered from that one. Check the crosses before saving: tap a wrong one to remove it, or tap a crossing it missed to add it. Photos and calibrations stay on this phone.</p>
+  <p><b>Photos that work best.</b> The whole sheet flat, square-on and in focus, north at the top (within about 20°), with the grid squares at least about 100 pixels across. Crossings hidden in towns or under a finger are skipped, and the map is less accurate beyond the outermost crossings found.</p>
   <p><b>Requirements.</b> Location only works when the page is opened over HTTPS (or from localhost). Keep the screen on while walking; browsers pause location in the background.</p>
   <div class="row"><button id="helpClose" class="primary">Close</button></div>
 </div>
@@ -298,6 +300,386 @@ const CALIB = (() => {
 
 if (typeof module !== 'undefined') module.exports = { GEO, CALIB };
 
+// ---- Automatic grid detection on a map photo ----
+// Finds the crossings of the blue 1 km grid lines. Works on the blue-minus-red channel, where grid lines are thin ridges.
+// 1. Coarse pass (~1000 px image): line tilt and spacing for both line families, and a seed crossing near the centre.
+// 2. Fine pass (full image): visit crossings outward from the seed; each one is re-measured from the line evidence
+//    just around it (six short segments along each line), so perspective, curl and folds are followed locally.
+// 3. Crossings that disagree with their neighbours are dropped.
+// Returns crossings with integer lattice indices (i to the east, j to the south); labelling needs one known reference.
+const GRID = (() => {
+  function channel(img, maxSide) {
+    const k = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.round(img.naturalWidth * k), h = Math.round(img.naturalHeight * k);
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.drawImage(img, 0, 0, w, h);
+    const d = g.getImageData(0, 0, w, h).data;
+    const S = new Int16Array(w * h);
+    for (let i = 0, j = 0; i < S.length; i++, j += 4) S[i] = d[j + 2] - d[j];
+    return { S, w, h, k };
+  }
+
+  // ---------- coarse estimate ----------
+  function highpass(h) {
+    const n = h.length, out = new Float64Array(n), r = 4;
+    for (let i = 0; i < n; i++) { let s = 0, c = 0; for (let q = Math.max(0, i - r); q <= Math.min(n - 1, i + r); q++) { s += h[q]; c++; } out[i] = h[i] - s / c; }
+    return out;
+  }
+  function acorr(h, maxLag) { // normalised autocorrelation of the high-passed histogram
+    const x = highpass(h); let m = 0; for (const v of x) m += v; m /= x.length;
+    for (let i = 0; i < x.length; i++) x[i] -= m;
+    const n = x.length, ac = new Float64Array(Math.min(maxLag, n - 1));
+    for (let L = 0; L < ac.length; L++) { let s = 0; for (let i = 0; i + L < n; i++) s += x[i] * x[i + L]; ac[L] = s / (n - L); }
+    const a0 = ac[0] || 1; for (let L = 0; L < ac.length; L++) ac[L] /= a0;
+    return ac;
+  }
+  // Best tilt for one line family inside a window; returns the projected histogram along the across axis.
+  function project(R, w, h, x0, x1, y0, y1, vertical) {
+    const vals = [];
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const v = R[y * w + x]; if (v > 3) vals.push(v); }
+    if (vals.length < 60) return null;
+    vals.sort((a, b) => a - b); const thr = vals[Math.floor(vals.length * 0.7)];
+    const px = [], py = [], pv = [];
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { const v = R[y * w + x]; if (v >= thr) { px.push(x); py.push(y); pv.push(v); } }
+    const xc = (x0 + x1) / 2, yc = (y0 + y1) / 2, lo = vertical ? x0 : y0, span = vertical ? x1 - x0 : y1 - y0;
+    const pad = Math.ceil(0.4 * (vertical ? y1 - y0 : x1 - x0)), n = span + 2 * pad;
+    let best = null;
+    for (let a = -0.36; a <= 0.3601; a += 0.01) {
+      const hist = new Float64Array(n);
+      for (let i = 0; i < px.length; i++) {
+        const t = vertical ? px[i] - a * (py[i] - yc) : py[i] - a * (px[i] - xc);
+        const b = Math.round(t) - lo + pad; if (b >= 0 && b < n) hist[b] += pv[i];
+      }
+      const hp = highpass(hist); let sc = 0; for (const v of hp) sc += v * v;
+      if (!best || sc > best.sc) best = { sc, a, hist };
+    }
+    return { a: best.a, hist: best.hist, lo: lo - pad, c: vertical ? yc : xc, span };
+  }
+  function linesNear(pr, P, target) { // position of the line nearest target, by comb phase + local peak
+    const H = pr.hist; let bp = 0, bs = -Infinity;
+    for (let ph = 0; ph < P; ph += 0.5) { let s = 0; for (let t = ph; t < H.length; t += P) s += H[Math.round(t)] || 0; if (s > bs) { bs = s; bp = ph; } }
+    const tt = target - pr.lo, line = bp + Math.round((tt - bp) / P) * P;
+    let lb = -1, lv = -Infinity;
+    for (let t = Math.round(line - P / 4); t <= Math.round(line + P / 4); t++) if ((H[t] || 0) > lv) { lv = H[t]; lb = t; }
+    return lb + pr.lo;
+  }
+  function coarse(ch) {
+    const { S, w, h } = ch;
+    const Rv = new Float32Array(w * h), Rh = new Float32Array(w * h);
+    for (let y = 3; y < h - 3; y++) for (let x = 3; x < w - 3; x++) {
+      const i = y * w + x, s = S[i];
+      Rv[i] = Math.max(0, s - (S[i - 2] + S[i + 2]) / 2, s - (S[i - 3] + S[i + 3]) / 2);
+      Rh[i] = Math.max(0, s - (S[i - 2 * w] + S[i + 2 * w]) / 2, s - (S[i - 3 * w] + S[i + 3 * w]) / 2);
+    }
+    const X0 = Math.round(w * 0.08), X1 = Math.round(w * 0.92), Y0 = Math.round(h * 0.08), Y1 = Math.round(h * 0.92);
+    // spacing: sum autocorrelations from the whole window and from 3x3 tiles (tiles cope with perspective)
+    const maxLag = Math.round(Math.max(w, h) / 2.5), comb = new Float64Array(maxLag), cnt = new Float64Array(maxLag);
+    const wins = [[X0, X1, Y0, Y1]];
+    for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) wins.push([X0 + (X1 - X0) * a / 3 | 0, X0 + (X1 - X0) * (a + 1) / 3 | 0, Y0 + (Y1 - Y0) * b / 3 | 0, Y0 + (Y1 - Y0) * (b + 1) / 3 | 0]);
+    const proj = wins.map(([x0, x1, y0, y1]) => ({ v: project(Rv, w, h, x0, x1, y0, y1, true), h: project(Rh, w, h, x0, x1, y0, y1, false) }));
+    proj.forEach((pr, k) => { for (const f of [pr.v, pr.h]) {
+      if (!f) continue;
+      const wt = k === 0 ? 3 : 1, ac = acorr(f.hist, Math.min(maxLag, Math.round(f.span * 0.7)));
+      for (let L = 0; L < ac.length; L++) { comb[L] += wt * ac[L]; cnt[L] += wt; }
+    } });
+    for (let L = 0; L < maxLag; L++) comb[L] = cnt[L] ? comb[L] / cnt[L] : 0;
+    const peaks = [];
+    for (let L = 8; L < comb.length - 1; L++) if (comb[L] > comb[L - 1] && comb[L] >= comb[L + 1] && comb[L] > 0) peaks.push(L);
+    peaks.sort((a, b) => comb[b] - comb[a]);
+    if (!peaks.length) return null;
+    // line directions and seed from the whole window (tiles hold too few lines to judge tilt reliably)
+    const cen = proj[0];
+    if (!cen.v || !cen.h) return null;
+    const V = cen.v, Hf = cen.h, den = 1 - V.a * Hf.a;
+    // candidate spacings: the strongest peaks plus half of the strongest (a 2x lag can win the sum)
+    const lags = peaks.slice(0, 3); const half = Math.round(peaks[0] / 2);
+    if (half >= 8 && !lags.some(L => Math.abs(L - half) <= 2)) { let hb = half; for (let q = half - 2; q <= half + 2; q++) if (comb[q] > comb[hb]) hb = q; if (hb > 8 && hb < comb.length - 1) lags.push(hb); }
+    const cands = lags.map(L => {
+      const a = comb[L - 1], b = comb[L], c = comb[L + 1], dn = a - 2 * b + c, P = L + (dn ? 0.5 * (a - c) / dn : 0);
+      const vx = linesNear(V, P, w / 2), hy = linesNear(Hf, P, h / 2);
+      const x = (vx - V.a * V.c + V.a * (hy - Hf.a * Hf.c)) / den, y = hy + Hf.a * (x - Hf.c);
+      return { P, seed: { x, y }, U: { x: P / den, y: Hf.a * P / den }, V: { x: V.a * P / den, y: P / den } };
+    });
+    return { cands };
+  }
+
+  // ---------- fine pass ----------
+  function sample(ch, x, y) {
+    const { S, w, h } = ch;
+    if (x < 0 || y < 0 || x >= w - 1 || y >= h - 1) return NaN;
+    const xi = x | 0, yi = y | 0, fx = x - xi, fy = y - yi, i = yi * w + xi;
+    return (S[i] * (1 - fx) + S[i + 1] * fx) * (1 - fy) + (S[i + w] * (1 - fx) + S[i + w + 1] * fx) * fy;
+  }
+  // Across-line offset of a ridge near point p (line direction dir, across direction n), or null.
+  function linePos(ch, p, dir, n, P, win) {
+    const seg = Math.max(5, Math.round(0.07 * P)), dd = Math.max(2, Math.round(0.02 * P));
+    const prof = [];
+    for (let k = -win - dd; k <= win + dd; k++) {
+      let s = 0, c = 0;
+      for (let m = -seg; m <= seg; m++) { const v = sample(ch, p.x + k * n.x + m * dir.x, p.y + k * n.y + m * dir.y); if (v === v) { s += v; c++; } }
+      if (c < seg) return null;
+      prof.push(s / c);
+    }
+    const r = [];
+    for (let k = dd; k < prof.length - dd; k++) r.push(prof[k] - (prof[k - dd] + prof[k + dd]) / 2);
+    let bi = 0; for (let k = 1; k < r.length; k++) if (r[k] > r[bi]) bi = k;
+    if (bi === 0 || bi === r.length - 1) return null;
+    const sorted = r.slice().sort((a, b) => a - b), med = sorted[sorted.length >> 1];
+    if (r[bi] - med < 2) return null;
+    const a = r[bi - 1], b = r[bi], c = r[bi + 1], den = a - 2 * b + c;
+    return bi - win + (den ? 0.5 * (a - c) / den : 0);
+  }
+  const norm = v => { const l = Math.hypot(v.x, v.y); return { x: v.x / l, y: v.y / l }; };
+  // Robust line through (s, a) samples: best pair by inlier count, then least squares on inliers. Returns offset at s = 0.
+  function fitOffset(pts, tol) {
+    if (pts.length < 3) return null;
+    let best = null;
+    for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) {
+      const [s1, a1] = pts[i], [s2, a2] = pts[j]; if (s1 === s2) continue;
+      const m = (a2 - a1) / (s2 - s1); if (Math.abs(m) > 0.1) continue;
+      const inl = pts.filter(([s, a]) => Math.abs(a - (a1 + m * (s - s1))) < tol);
+      if (!best || inl.length > best.length) best = inl;
+    }
+    if (!best || best.length < 3) return null;
+    const n = best.length, ms = best.reduce((t, p) => t + p[0], 0) / n, ma = best.reduce((t, p) => t + p[1], 0) / n;
+    let sxx = 0, sxa = 0; for (const [s, a] of best) { sxx += (s - ms) ** 2; sxa += (s - ms) * (a - ma); }
+    const m = sxx ? sxa / sxx : 0;
+    return { off: ma - m * ms, n };
+  }
+  const OFFS = [-0.42, -0.30, -0.18, 0.18, 0.30, 0.42];
+  function refine(ch, p, U, V, win) {
+    const P = (Math.hypot(U.x, U.y) + Math.hypot(V.x, V.y)) / 2, tol = Math.max(1.5, 0.012 * P);
+    const dv = norm(V), dh = norm(U);
+    let nv = { x: dv.y, y: -dv.x }; if (nv.x * dh.x + nv.y * dh.y < 0) nv = { x: -nv.x, y: -nv.y };
+    let nh = { x: dh.y, y: -dh.x }; if (nh.x * dv.x + nh.y * dv.y < 0) nh = { x: -nh.x, y: -nh.y };
+    let q = { ...p }, okV = false, okH = false, nV = 0, nH = 0;
+    for (let it = 0; it < 2; it++) {
+      const lv = Math.hypot(V.x, V.y), lh = Math.hypot(U.x, U.y), sv = [], sh = [];
+      for (const o of OFFS) {
+        const a = linePos(ch, { x: q.x + o * lv * dv.x, y: q.y + o * lv * dv.y }, dv, nv, P, win); if (a !== null) sv.push([o * lv, a]);
+        const b = linePos(ch, { x: q.x + o * lh * dh.x, y: q.y + o * lh * dh.y }, dh, nh, P, win); if (b !== null) sh.push([o * lh, b]);
+      }
+      const av = fitOffset(sv, tol), ah = fitOffset(sh, tol);
+      okV = av !== null; okH = ah !== null; nV = okV ? av.n : 0; nH = okH ? ah.n : 0;
+      if (okV) { q.x += av.off * nv.x; q.y += av.off * nv.y; }
+      if (okH) { q.x += ah.off * nh.x; q.y += ah.off * nh.y; }
+      win = Math.max(3, Math.round(win / 2));
+    }
+    return { x: q.x, y: q.y, okV, okH, nV, nH };
+  }
+
+  // Distance between neighbouring grid lines, measured from a known crossing r: walk along `dir` and record how strongly
+  // a line in direction `lineDir` shows at each step (long segments average out roads and labels), then take the
+  // smallest gap that most gaps between strong peaks are whole multiples of.
+  function spacingFrom(ch, r, dir, lineDir, maxU, P0) {
+    // line evidence along `dir` in four short strips beside the crossing; a grid line shows in (nearly) all of them,
+    // a road or label rarely does. Lines are taken where at least three strips agree.
+    const Pref = Math.min(P0, 0.3 * Math.min(ch.w, ch.h));
+    const seg = Math.max(6, Math.min(30, Math.round(0.06 * Pref))), dd = Math.max(2, Math.min(8, Math.round(0.02 * Pref)));
+    const all = [];
+    [-0.4, -0.25, 0.25, 0.4].forEach((o, k) => {
+      const n = 2 * (maxU + dd) + 1, prof = new Float64Array(n), ok = new Uint8Array(n);
+      const bx = r.x + o * Pref * lineDir.x, by = r.y + o * Pref * lineDir.y;
+      for (let i = 0; i < n; i++) {
+        const u = i - maxU - dd, cx = bx + u * dir.x, cy = by + u * dir.y; let sm = 0, c = 0;
+        for (let m = -seg; m <= seg; m++) { const v = sample(ch, cx + m * lineDir.x, cy + m * lineDir.y); if (v === v) { sm += v; c++; } }
+        if (c > seg) { prof[i] = sm / c; ok[i] = 1; }
+      }
+      const rid = new Float64Array(n), rv = [];
+      for (let i = dd; i < n - dd; i++) if (ok[i] && ok[i - dd] && ok[i + dd]) { rid[i] = prof[i] - (prof[i - dd] + prof[i + dd]) / 2; rv.push(rid[i]); }
+      if (rv.length < 50) return;
+      rv.sort((a, b) => a - b); const med = rv[rv.length >> 1];
+      const mad = rv.map(v => Math.abs(v - med)).sort((a, b) => a - b)[rv.length >> 1] || 1;
+      for (let i = dd + 1; i < n - dd - 1; i++) if (ok[i] && rid[i] > rid[i - 1] && rid[i] >= rid[i + 1] && rid[i] - med > Math.max(1.5, 3 * mad)) all.push([i - maxU - dd, k]);
+    });
+    all.sort((a, b) => a[0] - b[0]);
+    const lines = []; let cl = [];
+    const flush = () => { if (new Set(cl.map(p => p[1])).size >= 3) { const u = cl.map(p => p[0]).sort((a, b) => a - b); lines.push(u[u.length >> 1]); } cl = []; };
+    for (const p of all) { if (cl.length && p[0] - cl[0][0] > 4 + 0.02 * Math.abs(p[0])) flush(); cl.push(p); }
+    flush();
+    // the crossing itself sits on a line, so lines lie at whole multiples of the spacing from u = 0:
+    // score each spacing by the share of predicted lines actually present; the smallest well-supported one wins
+    const lo = Math.max(-maxU, lines[0] - 10), hi = Math.min(maxU, lines[lines.length - 1] + 10);
+    const score = c => {
+      let pred = 0, hit = 0;
+      for (let k = -40; k <= 40; k++) {
+        if (!k) continue; const u = k * c; if (u < lo || u > hi) continue; pred++;
+        const tol = 3 + 0.03 * Math.abs(u);
+        if (lines.some(l => Math.abs(l - u) <= tol)) hit++;
+      }
+      return pred >= 3 ? hit / pred : 0;
+    };
+    let bestS = 0; const sc = [];
+    for (let c = 20; c <= (hi - lo) / 3; c += 0.5) { const v = score(c); sc.push([c, v]); if (v > bestS) bestS = v; }
+    if (bestS < 0.5) return null;
+    // candidate spacings: centres of runs scoring near the best, refined by least squares over matched lines
+    const out = []; let run = [];
+    const close = () => {
+      if (!run.length) return;
+      const c0 = run[run.length >> 1][0], v = Math.max(...run.map(r => r[1]));
+      let num = 0, den = 0;
+      for (const l of lines) { const k = Math.round(l / c0); if (k && Math.abs(l - k * c0) <= 3 + 0.03 * Math.abs(l)) { num += k * l; den += k * k; } }
+      out.push({ c: den ? num / den : c0, v }); run = [];
+    };
+    for (const r of sc) { if (r[1] >= Math.max(0.5, 0.85 * bestS)) run.push(r); else close(); }
+    close();
+    return out;
+  }
+
+  function detect(img, opts = {}) {
+    const t0 = performance.now();
+    const chC = channel(img, 1024), est = coarse(chC);
+    if (!est) return { points: [], reason: 'no grid pattern found' };
+    const ch = channel(img, 4096), sc = ch.k / chC.k;
+    function confirm(r, U0, V0, P) { // how many of the 8 surrounding crossings are found where this lattice predicts
+      let n = 0;
+      for (const [a, b] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]]) {
+        const q = { x: r.x + a * U0.x + b * V0.x, y: r.y + a * U0.y + b * V0.y };
+        const t = refine(ch, q, U0, V0, Math.max(4, Math.round(0.12 * P)));
+        if (t.okV && t.okH && Math.hypot(t.x - q.x, t.y - q.y) < 0.08 * P) n++;
+      }
+      return n;
+    }
+    let best = null; const tried = [];
+    for (const cd of est.cands) {
+      const U0 = { x: cd.U.x * sc, y: cd.U.y * sc }, V0 = { x: cd.V.x * sc, y: cd.V.y * sc }, P0 = cd.P * sc;
+      if (P0 < 20) continue;
+      const s0 = { x: cd.seed.x * sc, y: cd.seed.y * sc }, dh = norm(U0), dv = norm(V0);
+      const maxU = Math.round(Math.min(0.45 * Math.max(ch.w, ch.h), 4.5 * P0));
+      // strong crossings in five regions (centre and the four quarters), each with its own spacing measurement
+      const qx = 0.25 * ch.w, qy = 0.25 * ch.h, seeds = [];
+      for (const [ox, oy] of [[0, 0], [-qx, -qy], [qx, -qy], [-qx, qy], [qx, qy]]) {
+        // move by whole cells so the coarse lattice phase is kept
+        const ci = Math.round((ox * V0.y - oy * V0.x) / (U0.x * V0.y - U0.y * V0.x)), cj = Math.round((oy * U0.x - ox * U0.y) / (U0.x * V0.y - U0.y * V0.x));
+        const b = { x: s0.x + ci * U0.x + cj * V0.x, y: s0.y + ci * U0.y + cj * V0.y };
+        if (b.x < 0.05 * ch.w || b.y < 0.05 * ch.h || b.x > 0.95 * ch.w || b.y > 0.95 * ch.h) continue;
+        let sd = null;
+        for (const fy of [0, 0.25, 0.5, 0.75]) for (const fx of [0, 0.25, 0.5, 0.75]) {
+          const r = refine(ch, { x: b.x + fx * U0.x + fy * V0.x, y: b.y + fx * U0.y + fy * V0.y }, U0, V0, Math.round(0.2 * P0));
+          if (r.nV >= 4 && r.nH >= 4 && (!sd || r.nV + r.nH > sd.nV + sd.nH)) sd = r;
+          if (sd && sd.nV + sd.nH >= 11) break;
+        }
+        if (!sd) continue;
+        const Cx = spacingFrom(ch, sd, dh, dv, maxU, P0) || [], Cy = spacingFrom(ch, sd, dv, dh, maxU, P0) || [];
+        let px = null, py = null, bd = Infinity;
+        for (const a of Cx) for (const c of Cy) {
+          const d = Math.abs(Math.log(a.c / c.c)) + 0.02 * Math.log(Math.min(a.c, c.c));
+          if (d < bd) { bd = d; px = a.c; py = c.c; }
+        }
+        if (px && Math.abs(Math.log(px / py)) <= 0.3) seeds.push({ sd, px, py });
+      }
+      tried.push({ P0, seeds: seeds.map(q => [Math.round(q.px), Math.round(q.py)]) });
+      if (!seeds.length) continue;
+      // consensus spacing: the largest group of seeds agreeing within 8% (smaller spacing on a tie)
+      let group = null;
+      for (const a of seeds) {
+        const g = seeds.filter(q => Math.abs(Math.log(q.px / a.px)) < 0.08 && Math.abs(Math.log(q.py / a.py)) < 0.08);
+        if (!group || g.length > group.length || (g.length === group.length && a.px < group[0].px)) group = g;
+      }
+      const medOf = arr => arr.sort((x, y) => x - y)[arr.length >> 1];
+      const px = medOf(group.map(q => q.px)), py = medOf(group.map(q => q.py));
+      const U1 = { x: dh.x * px, y: dh.y * px }, V1 = { x: dv.x * py, y: dv.y * py }, P1 = (px + py) / 2;
+      let pick = null;
+      for (const q of group) { const n = confirm(q.sd, U1, V1, P1); if (!pick || n > pick.n) pick = { n, seed: q.sd }; }
+      tried[tried.length - 1].n = pick.n;
+      if (pick.n >= 4) { best = { n: pick.n, seed: pick.seed, U0: U1, V0: V1, P: P1 }; break; }
+    }
+    if (!best) return { points: [], reason: 'could not lock onto the grid', debug: { tried } };
+    const { seed, U0, V0, P } = best;
+    const map = new Map(), key = (i, j) => i + ',' + j;
+    map.set(key(0, 0), { i: 0, j: 0, x: seed.x, y: seed.y, real: true, virt: 0, nV: seed.nV, nH: seed.nH, moved: 0 });
+    const queue = [[0, 0]], Ug = [], Vg = [];
+    const med = (arr, f) => { const v = arr.map(f).sort((a, b) => a - b); return v[v.length >> 1]; };
+    const gU = () => Ug.length >= 3 ? { x: med(Ug, v => v.x), y: med(Ug, v => v.y) } : U0;
+    const gV = () => Vg.length >= 3 ? { x: med(Vg, v => v.x), y: med(Vg, v => v.y) } : V0;
+    function vec(i, j, di, dj) { // local step vector at (i,j) in direction (di,dj), from real neighbours if possible
+      const a = map.get(key(i, j));
+      for (const sgn of [-1, 1]) {
+        const b = map.get(key(i + sgn * di, j + sgn * dj));
+        if (a && b && a.real && b.real) return { x: (b.x - a.x) * sgn, y: (b.y - a.y) * sgn };
+      }
+      const g = di ? gU() : gV(), sg = di || dj;
+      return { x: g.x * sg, y: g.y * sg };
+    }
+    const margin = 0.1 * P;
+    while (queue.length) {
+      const [i, j] = queue.shift(), cur = map.get(key(i, j));
+      for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const ni = i + di, nj = j + dj; if (map.has(key(ni, nj))) continue;
+        // predict from every known neighbour of the new crossing
+        let sx = 0, sy = 0, c = 0, bestVirt = 99;
+        for (const [ei, ej] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const m = map.get(key(ni - ei, nj - ej)); if (!m || m.dead) continue;
+          const v = vec(m.i, m.j, ei, ej); sx += m.x + v.x; sy += m.y + v.y; c++; bestVirt = Math.min(bestVirt, m.virt);
+        }
+        const pred = { x: sx / c, y: sy / c };
+        if (pred.x < -margin || pred.y < -margin || pred.x > ch.w + margin || pred.y > ch.h + margin) { map.set(key(ni, nj), { i: ni, j: nj, dead: true }); continue; }
+        const Ul = vec(cur.i, cur.j, 1, 0), Vl = vec(cur.i, cur.j, 0, 1);
+        const r = refine(ch, pred, Ul, Vl, Math.max(4, Math.round(0.06 * P)));
+        const moved = Math.hypot(r.x - pred.x, r.y - pred.y);
+        if (r.okV && r.okH && moved < 0.12 * P) {
+          map.set(key(ni, nj), { i: ni, j: nj, x: r.x, y: r.y, real: true, virt: 0, nV: r.nV, nH: r.nH, moved });
+          const m = map.get(key(i, j));
+          if (m.real) { const v = { x: (r.x - m.x) * (di || dj), y: (r.y - m.y) * (di || dj) }; (di ? Ug : Vg).push(v); }
+          queue.push([ni, nj]);
+        } else if (bestVirt < 2) {
+          // keep going across hidden stretches (towns, labels) for a couple of squares, using what evidence there is
+          const x = r.okV && moved < 0.12 * P ? r.x : pred.x, y = r.okH && moved < 0.12 * P ? r.y : pred.y;
+          map.set(key(ni, nj), { i: ni, j: nj, x: (r.okV || r.okH) ? x : pred.x, y: (r.okV || r.okH) ? y : pred.y, real: false, virt: bestVirt + 1 });
+          queue.push([ni, nj]);
+        } else map.set(key(ni, nj), { i: ni, j: nj, dead: true });
+      }
+    }
+    // drop crossings that disagree with their neighbours (worst first)
+    let pts = [...map.values()].filter(p => p.real);
+    const tol = 0.07 * P;
+    for (let guard = 0; guard < 200; guard++) {
+      const idx = new Map(pts.map(p => [key(p.i, p.j), p]));
+      let worst = null, wd = tol;
+      for (const p of pts) for (const [di, dj] of [[1, 0], [0, 1]]) {
+        const a = idx.get(key(p.i - di, p.j - dj)), b = idx.get(key(p.i + di, p.j + dj));
+        if (!a || !b) continue;
+        const d = Math.hypot(p.x - (a.x + b.x) / 2, p.y - (a.y + b.y) / 2);
+        if (d > wd) { wd = d; worst = p; }
+      }
+      if (!worst) break;
+      pts = pts.filter(p => p !== worst);
+    }
+    // keep only crossings with good evidence on both lines that also sit where their neighbours imply
+    // (on test photos this cut the share of crossings more than ~30 m out from about 5% to about 1.5%)
+    const idx = new Map(pts.map(p => [key(p.i, p.j), p]));
+    if (!opts.raw) pts = pts.filter(p => {
+      if (![[1, 0], [-1, 0], [0, 1], [0, -1]].some(([a, b]) => idx.has(key(p.i + a, p.j + b)))) return false;
+      // agreement with neighbours: midpoint of a pair either side, or straight-line extension from two on one side;
+      // the best-agreeing set counts, so one bad neighbour does not condemn a good crossing
+      let mid = -1, ext = -1;
+      for (const [di, dj] of [[1, 0], [0, 1]]) {
+        const a = idx.get(key(p.i - di, p.j - dj)), b = idx.get(key(p.i + di, p.j + dj));
+        if (a && b) { const d = Math.hypot(p.x - (a.x + b.x) / 2, p.y - (a.y + b.y) / 2); mid = mid < 0 ? d : Math.min(mid, d); }
+        for (const sg of [-1, 1]) {
+          const c1 = idx.get(key(p.i + sg * di, p.j + sg * dj)), c2 = idx.get(key(p.i + 2 * sg * di, p.j + 2 * sg * dj));
+          if (c1 && c2) { const d = Math.hypot(p.x - (2 * c1.x - c2.x), p.y - (2 * c1.y - c2.y)) / 2; ext = ext < 0 ? d : Math.min(ext, d); }
+        }
+      }
+      const dev = mid >= 0 ? mid : ext;
+      const m = Math.min(p.nV, p.nH);
+      return dev < 0 ? m >= 5 : (m >= 4 && dev <= 0.034 * P) || (m === 3 && dev <= 0.02 * P);
+    });
+    // scale back to the image's own pixels
+    const out = pts.map(p => ({ i: p.i, j: p.j, x: p.x / ch.k, y: p.y / ch.k, nV: p.nV, nH: p.nH, moved: p.moved / ch.k }));
+    const cx = img.naturalWidth / 2, cy = img.naturalHeight / 2;
+    let anchor = null, ad = Infinity;
+    for (const p of out) { const d = Math.hypot(p.x - cx, p.y - cy); if (d < ad) { ad = d; anchor = p; } }
+    return { points: out, anchor, spacing: P / ch.k, ms: Math.round(performance.now() - t0), debug: { cands: est.cands.map(c => ({ P: c.P * sc, seed: { x: c.seed.x * sc, y: c.seed.y * sc } })), tried } };
+  }
+  // Give every crossing a grid reference from one known crossing (E, N in metres), lines 1 km apart.
+  function label(points, anchor, E, N) {
+    return points.map(p => ({ E: E + (p.i - anchor.i) * 1000, N: N - (p.j - anchor.j) * 1000, x: p.x, y: p.y }));
+  }
+  return { detect, label, _refine: refine, _channel: channel, _spacing: spacingFrom };
+})();
+
 
 // ---------------- Built-in test map ----------------
 const TEST_MAP = {
@@ -316,7 +698,8 @@ const S = {
   img: null, mapName: '', points: [], cal: null, isTest: true,
   view: { s: 1, tx: 0, ty: 0 }, dpr: 1,
   fix: null, testFix: false, watchId: null, follow: false, wakeLock: null,
-  probe: null, calibMode: false, draft: [], pending: null
+  probe: null, calibMode: false, draft: [], pending: null,
+  detect: null, awaitTap: null
 };
 
 // ---------------- Storage (IndexedDB, local to this phone) ----------------
@@ -420,7 +803,13 @@ function endPointer(e) {
   ptrs.delete(e.pointerId); clearTimeout(pressTimer);
   if (ptrs.size === 0 && gesture && !gesture.moved && !gesture.long && performance.now() - gesture.t < 450) {
     const now = performance.now();
-    if (S.calibMode) calibTap(e.clientX, e.clientY);
+    if (S.awaitTap) { const f = S.awaitTap; S.awaitTap = null; f(toImage(e.clientX, e.clientY)); }
+    else if (S.detect) { // circle a different crossing
+      const [x, y] = toImage(e.clientX, e.clientY); let b = null, bd = Infinity;
+      for (const p of S.detect.points) { const d = Math.hypot(p.x - x, p.y - y); if (d < bd) { bd = d; b = p; } }
+      if (b) { S.detect.anchor = b; draw(); }
+    }
+    else if (S.calibMode) calibTap(e.clientX, e.clientY);
     else if (now - lastTap < 300) { zoomAt(e.clientX, e.clientY, 2); draw(); lastTap = 0; }
     else { lastTap = now; if (S.probe) { S.probe = null; hideToast(); draw(); } }
   }
@@ -460,6 +849,18 @@ function render() {
       ctx.strokeStyle = '#00e5ff'; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.arc(sx, sy, 14, 0, 2 * Math.PI); ctx.moveTo(sx - 22, sy); ctx.lineTo(sx + 22, sy); ctx.moveTo(sx, sy - 22); ctx.lineTo(sx, sy + 22); ctx.stroke();
     }
+  }
+
+  // detected crossings while waiting for the label
+  if (S.detect) {
+    ctx.lineWidth = 2;
+    for (const p of S.detect.points) {
+      const [sx, sy] = toScreen(p.x, p.y);
+      ctx.strokeStyle = '#00b8d9'; ctx.beginPath(); ctx.arc(sx, sy, 5, 0, 2 * Math.PI); ctx.stroke();
+    }
+    const a = S.detect.anchor, [ax, ay] = toScreen(a.x, a.y);
+    ctx.strokeStyle = '#ff2d55'; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(ax, ay, 22, 0, 2 * Math.PI); ctx.stroke();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(ax, ay, 25, 0, 2 * Math.PI); ctx.stroke();
   }
 
   // position
@@ -583,22 +984,25 @@ function showToast(t, ms = 6000) { const el = $('toast'); el.textContent = t; el
 function hideToast() { $('toast').style.display = 'none'; }
 
 // ---------------- Bottom sheet prompt ----------------
-function ask({ title, text, value = '', placeholder = '' }) {
+function ask({ title, text, value = '', placeholder = '', noInput = false, extra = null, ok = 'OK' }) {
   return new Promise(res => {
     $('sheetTitle').textContent = title; $('sheetText').textContent = text;
-    const inp = $('sheetInput'); inp.value = value; inp.placeholder = placeholder;
+    const inp = $('sheetInput'); inp.value = value; inp.placeholder = placeholder; inp.style.display = noInput ? 'none' : 'block';
+    const ex = $('sheetExtra'); ex.style.display = extra ? 'block' : 'none'; ex.textContent = extra || '';
+    $('sheetOk').textContent = ok;
     $('sheet').style.display = 'block'; $('status').style.display = 'none';
-    setTimeout(() => { inp.focus(); inp.select(); }, 50);
-    const done = v => { $('sheet').style.display = 'none'; $('status').style.display = S.calibMode ? 'none' : 'block'; $('sheetOk').onclick = $('sheetCancel').onclick = inp.onkeydown = null; res(v); };
-    $('sheetOk').onclick = () => done(inp.value);
+    if (!noInput) setTimeout(() => { inp.focus(); inp.select(); }, 50);
+    const done = v => { $('sheet').style.display = 'none'; $('status').style.display = S.calibMode ? 'none' : 'block'; $('sheetOk').onclick = $('sheetCancel').onclick = ex.onclick = inp.onkeydown = null; res(v); };
+    $('sheetOk').onclick = () => done(noInput ? true : inp.value);
     $('sheetCancel').onclick = () => done(null);
+    ex.onclick = () => done({ extra: true });
     inp.onkeydown = e => { if (e.key === 'Enter') done(inp.value); if (e.key === 'Escape') done(null); };
   });
 }
 
 // ---------------- Calibration ----------------
-function enterCalib() {
-  S.calibMode = true; S.draft = S.points.map(p => ({ ...p })); S.pending = null; S.probe = null; hideToast();
+function enterCalib(draft) {
+  S.calibMode = true; S.draft = (draft || S.points).map(p => ({ ...p })); S.pending = null; S.probe = null; hideToast();
   canvas.classList.add('calib'); $('calibBar').style.display = 'block'; $('status').style.display = 'none';
   updateCalibStats(); draw();
 }
@@ -617,6 +1021,16 @@ function suggestRef(x, y) {
 async function calibTap(sx, sy) {
   const [x, y] = toImage(sx, sy);
   if (x < 0 || y < 0 || x > S.img.naturalWidth || y > S.img.naturalHeight) return;
+  // tapping on an existing cross offers to remove it
+  let near = -1, nd = 18;
+  S.draft.forEach((p, i) => { const [px, py] = toScreen(p.x, p.y), d = Math.hypot(px - sx, py - sy); if (d < nd) { nd = d; near = i; } });
+  if (near >= 0) {
+    const p = S.draft[near]; S.pending = { x: p.x, y: p.y }; draw();
+    const ok = await ask({ title: 'Remove this point?', text: 'The cross at ' + GEO.formatGridRef(p.E, p.N, 2) + ' will be left out of the calibration.', noInput: true, ok: 'Remove' });
+    S.pending = null;
+    if (ok) S.draft.splice(near, 1);
+    updateCalibStats(); draw(); return;
+  }
   S.pending = { x, y }; draw();
   const hint = S.draft.length >= 4 ? 'Suggested from the points so far; check it against the map.' : (S.fix ? 'Suggested from your GPS position; check it against the map.' : '');
   const v = await ask({ title: 'Grid reference of this crossing', text: 'Example: W 66 74 is the crossing of the 66 and 74 lines in square W. ' + hint, value: suggestRef(x, y), placeholder: 'W 66 74' });
@@ -648,6 +1062,49 @@ $('calibSave').onclick = async () => {
   exitCalib(); updateStatus();
 };
 
+// ---------------- Automatic grid finding ----------------
+function waitForTap(message) {
+  showToast(message, 60000);
+  return new Promise(res => { S.awaitTap = p => { hideToast(); res(p); }; });
+}
+async function autoCalibrate() {
+  if (S.calibMode) exitCalib();
+  S.probe = null;
+  showToast('Looking for the grid…', 60000);
+  await new Promise(r => setTimeout(r, 60)); // let the message show before the work starts
+  let det;
+  try { det = GRID.detect(S.img); } catch (e) { det = { points: [], reason: e.message }; }
+  hideToast();
+  if (!det.points || det.points.length < 6) {
+    await ask({ title: 'Grid not found', text: 'The app could not find enough grid lines in this photo (' + (det.reason || 'too few crossings') + '). You can calibrate it by hand instead: tap crossings and type their references.', noInput: true, ok: 'Calibrate by hand' });
+    enterCalib([]); return;
+  }
+  S.detect = det; fitView(); draw();
+  let E = null, N = null;
+  while (E === null) {
+    const v = await ask({
+      title: 'Found ' + det.points.length + ' grid crossings',
+      text: 'Type the grid reference of the circled crossing, e.g. W 66 74. Tap another crossing to circle that one instead (one near the printed grid numbers is easiest).' + (S.fix ? ' Or, if you are standing on this map, use your position.' : ''),
+      placeholder: 'W 66 74', extra: S.fix ? 'Tap where I am' : null
+    });
+    if (v === null) { S.detect = null; draw(); return; }
+    if (v && v.extra) {
+      const p = await waitForTap('Tap where you are on the map');
+      const rel = CALIB.create(det.points.map(q => ({ E: (q.i - det.anchor.i) * 1000, N: -(q.j - det.anchor.j) * 1000, x: q.x, y: q.y })));
+      const g = rel.toGrid(p[0], p[1]);
+      E = Math.round((S.fix.grid.E - g[0]) / 1000) * 1000; N = Math.round((S.fix.grid.N - g[1]) / 1000) * 1000;
+      showToast('Circled crossing taken as ' + GEO.formatGridRef(E, N, 2));
+      break;
+    }
+    const r = GEO.parseRef(String(v));
+    if (!r || r.lat != null) { showToast('Could not read that reference. Try e.g. W 66 74'); continue; }
+    E = Math.round(r.E / 1000) * 1000; N = Math.round(r.N / 1000) * 1000;
+  }
+  const pts = GRID.label(det.points, det.anchor, E, N);
+  S.detect = null;
+  enterCalib(pts);
+}
+
 // ---------------- Menu ----------------
 function hideMenu() { $('menu').style.display = 'none'; }
 $('bMenu').onclick = () => { $('menu').style.display = $('menu').style.display === 'block' ? 'none' : 'block'; };
@@ -676,12 +1133,13 @@ $('mLoad').onclick = () => {
       const img = await loadImage(URL.createObjectURL(blob));
       await DB.put('current', { blob, name: f.name, points: [] }).catch(() => showToast('Could not store the photo; it will be lost on reload'));
       await useMap({ img, name: f.name, points: [], isTest: false });
-      enterCalib();
+      autoCalibrate();
     } catch (e) { showToast(e.message); }
   };
   inp.click();
 };
 $('mCalib').onclick = () => { hideMenu(); enterCalib(); };
+$('mAuto').onclick = () => { hideMenu(); autoCalibrate(); };
 $('mReset').onclick = async () => { hideMenu(); await DB.del('current').catch(() => {}); await loadTestMap(); };
 
 addEventListener('resize', () => { resize(); });
